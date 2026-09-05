@@ -429,6 +429,9 @@ local function UpdateRow(row, order, analysis)
 	if analysis.needsConcentration then
 		local cost = analysis.concentrationCost or 0
 		local text = cost > 0 and ("Needs Concentration: " .. cost) or "Needs Concentration"
+		if analysis.concentrationEstimated then
+			text = text .. " (est., missing mats)"
+		end
 		row.qualityLine:SetText(ColorText(text, 1, 0.72, 0.2))
 		row.qualityLine:Show()
 	else

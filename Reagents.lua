@@ -433,67 +433,6 @@ local function TakeProvidedForSlot(providedList, used, slot)
 	return 0
 end
 
-local function OperationReagents(analysis)
-	local reagents = {}
-	local function add(chip)
-		if chip and chip.dataSlotIndex and (chip.itemID or chip.currencyID) then
-			table.insert(reagents, {
-				reagent = {
-					itemID = chip.itemID,
-					currencyID = chip.currencyID,
-				},
-				dataSlotIndex = chip.dataSlotIndex,
-				quantity = chip.quantity or 0,
-			})
-		end
-	end
-	for _, chip in ipairs(analysis.provided or {}) do
-		add(chip)
-	end
-	for _, chip in ipairs(analysis.needed or {}) do
-		add(chip)
-	end
-	return reagents
-end
-
-local function PackList(list)
-	if not list then
-		return {}
-	end
-	if list[1] then
-		return list
-	end
-	local packed = {}
-	for _, entry in pairs(list) do
-		if type(entry) == "table" then
-			table.insert(packed, entry)
-		end
-	end
-	return packed
-end
-
-local function AddOperationReagent(reagents, seen, itemID, currencyID, dataSlotIndex, quantity)
-	if not dataSlotIndex or seen[dataSlotIndex] then
-		return
-	end
-	if not itemID and not currencyID then
-		return
-	end
-	quantity = tonumber(quantity) or 0
-	if quantity <= 0 then
-		return
-	end
-	seen[dataSlotIndex] = true
-	table.insert(reagents, {
-		reagent = {
-			itemID = itemID,
-			currencyID = currencyID,
-		},
-		dataSlotIndex = dataSlotIndex,
-		quantity = quantity,
-	})
-end
-
 local function LowestSlotReagent(slot)
 	if not slot or not slot.reagents then
 		return nil, nil
@@ -508,63 +447,102 @@ local function LowestSlotReagent(slot)
 	return nil, nil
 end
 
--- Reagents the ORDER actually crafts with: patron mats, then the lowest
--- quality option for empty required slots. Never the player's bag upgrades
--- and never the player's remaining concentration.
+-- The operation API only accepts modified-reagent slots, the quality-bearing ones.
+-- Including a plain reagent slot makes it return nothing at all, and dataSlotIndex
+-- is only unique within a slot type, so plain and modified slots reuse the numbers.
+local function IsQualitySlot(slot)
+	return slot ~= nil
+		and slot.dataSlotIndex ~= nil
+		and slot.dataSlotType == ModifiedSlot
+		and slot.reagentType == BasicType
+		and not slot.hiddenInCraftingForm
+		and SlotQuantityRequired(slot) > 0
+end
+
+-- Reagents the ORDER actually crafts with. Mirrors Blizzard's AllocateReagents:
+-- walk each slot's quality tiers cheapest first and take only what is in hand,
+-- counting patron mats as held. Returns whether every slot came out filled.
 local function ConcentrationReagents(order, analysis)
 	local reagents = {}
-	local seen = {}
-	local slotMap = {}
+	local complete = true
+	local estimated = false
 	local schematic = C_TradeSkillUI.GetRecipeSchematic(
 		order.spellID,
 		order.isRecraft and true or false,
 		order.recipeLevel
 	)
-	if schematic and schematic.reagentSlotSchematics then
-		for _, slot in ipairs(schematic.reagentSlotSchematics) do
-			if slot.slotIndex and slot.dataSlotIndex then
-				slotMap[slot.slotIndex] = slot.dataSlotIndex
-			end
+	if not schematic or not schematic.reagentSlotSchematics then
+		return reagents, false, false
+	end
+
+	local providedByItem = {}
+	for _, chip in ipairs(analysis.provided or {}) do
+		if chip.itemID then
+			providedByItem[chip.itemID] = (providedByItem[chip.itemID] or 0) + (chip.quantity or 0)
 		end
 	end
 
-	for _, chip in ipairs(analysis.provided or {}) do
-		AddOperationReagent(
-			reagents,
-			seen,
-			chip.itemID,
-			chip.currencyID,
-			chip.dataSlotIndex or slotMap[chip.slotIndex] or chip.slotIndex,
-			chip.quantity
-		)
-	end
-	for _, entry in ipairs(PackList(order.reagents or order.reagentInfos)) do
-		if IsCustomerProvided(entry) then
-			local info = OrderReagentInfo(entry)
-			local itemID = ReagentItemID(info) or ReagentItemID(entry)
-			local currencyID = ReagentCurrencyID(info) or ReagentCurrencyID(entry)
-			local quantity = GetEntryQuantity(entry, info)
-			local slotIndex = GetEntrySlotIndex(entry, info)
-			local dataSlotIndex = (info and info.dataSlotIndex) or entry.dataSlotIndex or slotMap[slotIndex] or slotIndex
-			AddOperationReagent(reagents, seen, itemID, currencyID, dataSlotIndex, quantity)
-		end
-	end
-	if schematic and schematic.reagentSlotSchematics then
-		for _, slot in ipairs(schematic.reagentSlotSchematics) do
-			if SlotIsRequired(slot) and slot.dataSlotIndex and not seen[slot.dataSlotIndex] then
-				local itemID, currencyID = LowestSlotReagent(slot)
-				AddOperationReagent(
-					reagents,
-					seen,
-					itemID,
-					currencyID,
-					slot.dataSlotIndex,
-					SlotQuantityRequired(slot)
-				)
+	for _, slot in ipairs(schematic.reagentSlotSchematics) do
+		if IsQualitySlot(slot) then
+			local options = slot.reagents or {}
+			local remaining = SlotQuantityRequired(slot)
+			-- One entry per tier, so a slot half-covered from bags and half estimated
+			-- does not send the same item twice.
+			local tierOrder = {}
+			local taken = {}
+			local function Take(itemID, amount)
+				if not itemID or amount <= 0 then
+					return
+				end
+				if not taken[itemID] then
+					taken[itemID] = 0
+					table.insert(tierOrder, itemID)
+				end
+				taken[itemID] = taken[itemID] + amount
+				remaining = remaining - amount
+			end
+
+			-- Patron mats are locked into their slot, so they get spent first.
+			for _, reagent in ipairs(options) do
+				local itemID = ReagentItemID(reagent)
+				local pool = (itemID and providedByItem[itemID]) or 0
+				if remaining > 0 and pool > 0 then
+					local amount = math.min(pool, remaining)
+					providedByItem[itemID] = pool - amount
+					Take(itemID, amount)
+				end
+			end
+			-- Then our own bags, cheapest tier first, taking only what is in hand.
+			for _, reagent in ipairs(options) do
+				local itemID = ReagentItemID(reagent)
+				if remaining > 0 and itemID then
+					Take(itemID, math.min(ns.CountItem(itemID), remaining))
+				end
+			end
+			-- Mats we do not own yet still get costed, at the cheapest tier, so the
+			-- figure and its filter keep working. That is the worst case, and the
+			-- order cannot be crafted in this state anyway.
+			if remaining > 0 then
+				local itemID = LowestSlotReagent(slot)
+				if itemID then
+					Take(itemID, remaining)
+					estimated = true
+				end
+			end
+
+			if remaining > 0 then
+				complete = false
+			end
+			for _, itemID in ipairs(tierOrder) do
+				table.insert(reagents, {
+					reagent = { itemID = itemID },
+					dataSlotIndex = slot.dataSlotIndex,
+					quantity = taken[itemID],
+				})
 			end
 		end
 	end
-	return reagents
+	return reagents, complete, estimated
 end
 
 local function RecipeIDForOrder(order)
@@ -583,15 +561,21 @@ local function RecipeIDForOrder(order)
 	return order.spellID
 end
 
+-- Returns the operation info, or nil plus why it failed. The reason matters: a
+-- malformed reagent list makes the API error instead of answering, and that used
+-- to be swallowed here and silently fall back to an empty allocation.
 local function TryOperation(api, ...)
 	if not api then
-		return nil
+		return nil, "api unavailable"
 	end
 	local ok, info = pcall(api, ...)
-	if ok and type(info) == "table" then
+	if not ok then
+		return nil, "error: " .. tostring(info)
+	end
+	if type(info) == "table" then
 		return info
 	end
-	return nil
+	return nil, "returned " .. type(info)
 end
 
 local function QueryOperation(recipeID, order, reagents, applyConcentration)
@@ -612,17 +596,17 @@ end
 
 -- Always concentration-off: the concentration-on query fails when the player
 -- cannot afford the spend, which made the board follow the remaining pool.
+-- The second return says whether the answer came from a real allocation. An
+-- empty allocation reports base skill with no reagent bonus, which looks like a
+-- craft that needs concentration even when it does not.
 local function GetOperation(recipeID, order, reagents)
 	if reagents and #reagents > 0 then
 		local info = QueryOperation(recipeID, order, reagents, false)
 		if info then
-			return info
+			return info, true
 		end
 	end
-	-- Some recipes reject a reconstructed reagent list and answer nothing at all.
-	-- With no allocation the game reports the same base numbers Blizzard shows
-	-- on the order page before you fill any slots.
-	return QueryOperation(recipeID, order, {}, false)
+	return QueryOperation(recipeID, order, {}, false), false
 end
 
 -- Whether the ORDER requires concentration. Never reads the player's remaining
@@ -630,6 +614,7 @@ end
 function ns.AnalyzeConcentration(order, analysis)
 	analysis.needsConcentration = false
 	analysis.concentrationCost = 0
+	analysis.concentrationEstimated = false
 	analysis.expectedQuality = 0
 	analysis.requiredQuality = order and order.minQuality or 0
 	analysis.skill = 0
@@ -644,8 +629,8 @@ function ns.AnalyzeConcentration(order, analysis)
 	end
 
 	local recipeID = RecipeIDForOrder(order)
-	local reagents = ConcentrationReagents(order, analysis)
-	local info = GetOperation(recipeID, order, reagents)
+	local reagents, complete, estimated = ConcentrationReagents(order, analysis)
+	local info, allocated = GetOperation(recipeID, order, reagents)
 	if not info then
 		return
 	end
@@ -663,10 +648,18 @@ function ns.AnalyzeConcentration(order, analysis)
 		return
 	end
 
+	-- Only a trustworthy allocation may claim a cost: either the game accepted our
+	-- reagent list, or the recipe has no quality-bearing slots so an empty list is
+	-- already accurate. Anything else stays silent instead of crying wolf.
+	if not complete or (#reagents > 0 and not allocated) then
+		return
+	end
+
 	local orderCost = tonumber(info.concentrationCost) or 0
 	if orderCost > 0 then
 		analysis.needsConcentration = true
 		analysis.concentrationCost = orderCost
+		analysis.concentrationEstimated = estimated
 	end
 end
 
@@ -697,11 +690,41 @@ function ns.DumpConcentration()
 			tostring(recipeID),
 			#reagents
 		))
+		local schematic = C_TradeSkillUI.GetRecipeSchematic(
+			order.spellID,
+			order.isRecraft and true or false,
+			order.recipeLevel
+		)
+		for i, slot in ipairs(schematic and schematic.reagentSlotSchematics or {}) do
+			local itemID = LowestSlotReagent(slot)
+			print(string.format(
+				"   slot %d: data %s  rType %s  dType %s  need %d  opts %d  first %s  required %s",
+				i,
+				tostring(slot.dataSlotIndex),
+				tostring(slot.reagentType),
+				tostring(slot.dataSlotType),
+				SlotQuantityRequired(slot),
+				slot.reagents and #slot.reagents or 0,
+				tostring(itemID),
+				tostring(SlotIsRequired(slot))
+			))
+		end
+		for i, entry in ipairs(reagents) do
+			local reagent = entry.reagent or {}
+			print(string.format(
+				"   built %d: item %s  currency %s  data %s  qty %s",
+				i,
+				tostring(reagent.itemID),
+				tostring(reagent.currencyID),
+				tostring(entry.dataSlotIndex),
+				tostring(entry.quantity)
+			))
+		end
 		for _, variant in ipairs(DUMP_VARIANTS) do
-			local info
+			local info, reason
 			local args = variant.empty and {} or reagents
 			if variant.forOrder and order.orderID then
-				info = TryOperation(
+				info, reason = TryOperation(
 					C_TradeSkillUI.GetCraftingOperationInfoForOrder,
 					recipeID,
 					args,
@@ -709,7 +732,9 @@ function ns.DumpConcentration()
 					variant.conc
 				)
 			elseif not variant.forOrder then
-				info = TryOperation(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, args, nil, variant.conc)
+				info, reason = TryOperation(C_TradeSkillUI.GetCraftingOperationInfo, recipeID, args, nil, variant.conc)
+			else
+				reason = "no orderID"
 			end
 			if info then
 				print(string.format(
@@ -721,7 +746,7 @@ function ns.DumpConcentration()
 					tostring(info.concentrationCost)
 				))
 			else
-				print(string.format("   %s: no data", variant.label))
+				print(string.format("   %s: no data |cffff6666(%s)|r", variant.label, tostring(reason)))
 			end
 		end
 	end

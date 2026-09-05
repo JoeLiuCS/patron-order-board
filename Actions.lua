@@ -163,6 +163,36 @@ local function GetOrderView()
 	return ProfessionsFrame and ProfessionsFrame.OrdersPage and ProfessionsFrame.OrdersPage.OrderView
 end
 
+local blizzardRefreshPending = false
+
+-- Blizzard's browse list only repopulates from its own search callback. Normally its order view
+-- drives that (CRAFTINGORDERS_CLAIMED_ORDER_REMOVED -> CloseOrder -> StartDefaultSearch), but we
+-- hide that view ourselves, which unregisters its events before the removal arrives. Re-issuing
+-- the search here is what drops a finished order from Blizzard's list.
+function ns.RefreshBlizzardOrderList()
+	if blizzardRefreshPending then
+		return
+	end
+	blizzardRefreshPending = true
+	C_Timer.After(0.1, function()
+		blizzardRefreshPending = false
+		local page = ProfessionsFrame and ProfessionsFrame.OrdersPage
+		if not page or not page:IsShown() then
+			return
+		end
+		if page.lastRequest and page.SendOrderRequest then
+			-- A carried-over offset appends another page instead of replacing the list.
+			page.lastRequest.offset = 0
+			if pcall(page.SendOrderRequest, page, page.lastRequest) then
+				return
+			end
+		end
+		if page.StartDefaultSearch then
+			pcall(page.StartDefaultSearch, page)
+		end
+	end)
+end
+
 local function ReturnToPatronList()
 	local page = ProfessionsFrame and ProfessionsFrame.OrdersPage
 	if page then
@@ -173,6 +203,7 @@ local function ReturnToPatronList()
 			page.OrderView:Hide()
 		end
 	end
+	ns.RefreshBlizzardOrderList()
 	if ns.EnsureBoardShown then
 		ns.EnsureBoardShown()
 	elseif ns.ShowBoard then
@@ -460,6 +491,9 @@ function ns.OnClaimedOrderRemoved()
 	if ns.pending and ns.pending.phase ~= "fulfill" and ns.pending.phase ~= "await-fulfill" then
 		ns.pending = nil
 	end
+	-- The server has only dropped the order by this point, so this is the refresh that returns
+	-- an up-to-date list. The debounce folds it together with the one from ReturnToPatronList.
+	ns.RefreshBlizzardOrderList()
 	ns.RefreshUI()
 end
 

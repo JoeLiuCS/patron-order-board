@@ -75,19 +75,42 @@ local function CollectLiveOrders()
 	return orders
 end
 
+-- The live list is only whatever the client last fetched, and it narrows to the
+-- single claimed order once an order is started. Layering it over the cache keeps
+-- every card on the board, so ForgetOrder stays the only thing that removes one.
+local function MergeLiveOrders(cached, live)
+	local merged = {}
+	local indexByID = {}
+	for _, order in ipairs(cached or {}) do
+		table.insert(merged, order)
+		if order.orderID then
+			indexByID[order.orderID] = #merged
+		end
+	end
+	for _, order in ipairs(live or {}) do
+		local index = order.orderID and indexByID[order.orderID]
+		if index then
+			merged[index] = order
+		else
+			table.insert(merged, order)
+			if order.orderID then
+				indexByID[order.orderID] = #merged
+			end
+		end
+	end
+	return merged
+end
+
 function ns.GetPatronOrders()
 	local profession = CurrentProfession()
 	if not profession then
 		return {}
 	end
-	if ns.liveOrdersProfession == profession then
-		local live = CollectLiveOrders()
-		if #live > 0 then
-			return live
-		end
-		return FilterRemoved(CopyOrders(ns.orderCache[profession]))
+	local cached = FilterRemoved(CopyOrders(ns.orderCache[profession]))
+	if ns.liveOrdersProfession ~= profession then
+		return cached
 	end
-	return FilterRemoved(CopyOrders(ns.orderCache[profession]))
+	return MergeLiveOrders(cached, CollectLiveOrders())
 end
 
 function ns.IsProfessionOpen()
