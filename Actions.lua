@@ -287,15 +287,17 @@ function ns.StartOrder(order, analysis)
 		ns.Print("Could not detect your profession.")
 		return
 	end
+	-- Claim on the click itself. Refreshing first disables this button, and 12.1.7
+	-- treats that as consuming the hardware event ClaimOrder now requires.
+	C_CraftingOrders.ClaimOrder(order.orderID, profession)
 	ns.pending = {
 		orderID = order.orderID,
 		order = order,
 		analysis = analysis,
 		phase = "claim",
 	}
-	ns.RefreshUI()
 	ArmTimeout(order.orderID)
-	C_CraftingOrders.ClaimOrder(order.orderID, profession)
+	ns.RefreshUI()
 end
 
 function ns.CancelOrder(order, analysis)
@@ -309,15 +311,15 @@ function ns.CancelOrder(order, analysis)
 		ns.Print("Could not detect your profession.")
 		return
 	end
+	C_CraftingOrders.ReleaseOrder(order.orderID, profession)
 	ns.pending = {
 		orderID = order.orderID,
 		order = order,
 		analysis = analysis,
 		phase = "release",
 	}
-	ns.RefreshUI()
 	ArmTimeout(order.orderID)
-	C_CraftingOrders.ReleaseOrder(order.orderID, profession)
+	ns.RefreshUI()
 end
 
 local function BeginAutoComplete()
@@ -365,60 +367,38 @@ function ns.CraftOrder(order, analysis, autoComplete)
 		return
 	end
 	local live = ns.GetLiveOrder(order) or order
+	local applyConcentration = analysis and analysis.needsConcentration or false
+	local reagents = analysis and analysis.craftingReagents
+	if reagents and #reagents == 0 then
+		reagents = nil
+	end
+
+	-- CraftRecipe is also hardware-event gated. Opening Blizzard's order view or
+	-- refreshing the board before the cast burns the click, so craft first.
+	if applyConcentration then
+		ns.Print("This order needs Concentration to hit the required quality.")
+	end
+	if C_TradeSkillUI.OpenRecipe then
+		C_TradeSkillUI.OpenRecipe(live.spellID)
+	end
+	if live.isRecraft then
+		C_TradeSkillUI.RecraftRecipeForOrder(live.orderID, live.outputItemGUID, reagents, nil, applyConcentration)
+	else
+		C_TradeSkillUI.CraftRecipe(live.spellID, 1, reagents, nil, live.orderID, applyConcentration)
+	end
+
 	ns.pending = {
 		orderID = live.orderID,
 		order = live,
 		analysis = analysis,
 		phase = "craft",
 		spellID = live.spellID,
-		craftStarted = false,
+		craftStarted = true,
 		autoComplete = autoComplete and true or false,
 	}
-	ns.RefreshUI()
 	ArmTimeout(live.orderID)
-
 	OpenBlizzardOrder(live)
-	local view = GetOrderView()
-	local applyConcentration = analysis and analysis.needsConcentration or false
-	if applyConcentration then
-		ns.Print("This order needs Concentration to hit the required quality.")
-		local form = view and view.OrderDetails and view.OrderDetails.SchematicForm
-		local tx = form and form.transaction
-		if tx and tx.SetApplyConcentration then
-			pcall(function()
-				tx:SetApplyConcentration(true)
-			end)
-		end
-	end
-	ns.pending.craftStarted = true
-	local crafted = false
-	if view then
-		if live.isRecraft and view.RecraftOrder then
-			view:RecraftOrder()
-			crafted = true
-		elseif view.CraftOrder then
-			view:CraftOrder()
-			crafted = true
-		elseif view.CreateButton then
-			view.CreateButton:Click()
-			crafted = true
-		end
-	end
-
-	if not crafted then
-		if C_TradeSkillUI.OpenRecipe then
-			C_TradeSkillUI.OpenRecipe(live.spellID)
-		end
-		local reagents = analysis.craftingReagents
-		if reagents and #reagents == 0 then
-			reagents = nil
-		end
-		if live.isRecraft then
-			C_TradeSkillUI.RecraftRecipeForOrder(live.orderID, live.outputItemGUID, reagents, nil, applyConcentration)
-		else
-			C_TradeSkillUI.CraftRecipe(live.spellID, 1, reagents, nil, live.orderID, applyConcentration)
-		end
-	end
+	ns.RefreshUI()
 end
 
 function ns.CompleteOrder(order, analysis)
@@ -433,15 +413,15 @@ function ns.CompleteOrder(order, analysis)
 		ns.Print("Could not detect your profession.")
 		return
 	end
+	C_CraftingOrders.FulfillOrder(live.orderID, "", profession)
 	ns.pending = {
 		orderID = live.orderID,
 		order = live,
 		analysis = analysis,
 		phase = "fulfill",
 	}
-	ns.RefreshUI()
 	ArmTimeout(live.orderID)
-	C_CraftingOrders.FulfillOrder(live.orderID, "", profession)
+	ns.RefreshUI()
 end
 
 function ns.OnClaimResponse(result, orderID)

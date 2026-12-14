@@ -366,31 +366,28 @@ local function CreateRow(parent, index)
 	row.startButton:SetSize(BUTTON_WIDTH, 22)
 	row.startButton:SetPoint("TOPRIGHT", -10, -52)
 	row.startButton:SetText("Start Order")
-	row.startButton:SetScript("OnClick", function(self)
-		if self.order and self.analysis then
-			ns.StartOrder(self.order, self.analysis)
-		end
-	end)
+	-- OnMouseDown keeps the hardware event that ClaimOrder/CraftRecipe require.
+	-- OnClick can fire after the template has already spent it.
+	local function BindAction(button, handler)
+		button:HookScript("OnMouseDown", function(self, mouseButton)
+			if mouseButton == "LeftButton" and self:IsEnabled() and self.order and self.analysis then
+				handler(self.order, self.analysis)
+			end
+		end)
+	end
+	BindAction(row.startButton, ns.StartOrder)
 
 	row.cancelButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
 	row.cancelButton:SetSize(BUTTON_WIDTH, 22)
 	row.cancelButton:SetPoint("TOPRIGHT", -10, -52)
 	row.cancelButton:SetText("Cancel")
-	row.cancelButton:SetScript("OnClick", function(self)
-		if self.order and self.analysis then
-			ns.CancelOrder(self.order, self.analysis)
-		end
-	end)
+	BindAction(row.cancelButton, ns.CancelOrder)
 
 	row.finishButton = CreateFrame("Button", nil, row, "UIPanelButtonTemplate")
 	row.finishButton:SetSize(BUTTON_WIDTH, 22)
 	row.finishButton:SetPoint("TOPRIGHT", -10, -76)
 	row.finishButton:SetText("Craft & Complete")
-	row.finishButton:SetScript("OnClick", function(self)
-		if self.order and self.analysis then
-			ns.FinishOrder(self.order, self.analysis)
-		end
-	end)
+	BindAction(row.finishButton, ns.FinishOrder)
 
 	local function BindTooltip(button)
 		button:SetScript("OnEnter", function(self)
